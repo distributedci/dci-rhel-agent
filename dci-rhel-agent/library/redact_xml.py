@@ -23,7 +23,6 @@ DECLARED_ENCODING = re.compile(br'''<\?xml[^>]*?encoding\s*=\s*["']([A-Za-z0-9._
 
 
 def compile_patterns(module):
-    """Turn the patterns argument into (regexp, replacement) pairs."""
     compiled = []
     for index, pattern in enumerate(module.params['patterns']):
         if 'regexp' not in pattern:
@@ -46,7 +45,6 @@ def compile_patterns(module):
 
 
 def redact(value, compiled):
-    """Apply every pattern to one string, reporting whether it changed."""
     if not value:
         return value, False
     redacted = value
@@ -78,12 +76,6 @@ def parse_with_comments(path):
 
 
 def markers_of(compiled):
-    """The replacement texts, and their escaped spelling, as written out.
-
-    A marker is not a leak, but it can read like one: with a secret of 'a',
-    '<redacted for security>' matches the pattern.  They are blanked before
-    a file is searched for anything left over.
-    """
     markers = []
     for _, replacement in compiled:
         marker = re.sub(r'\\g<\d+>|\\\d', '', replacement)
