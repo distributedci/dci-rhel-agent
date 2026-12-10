@@ -6,6 +6,7 @@ import argparse
 import subprocess
 import signal
 import sys
+import tempfile
 import yaml
 import os
 
@@ -36,6 +37,46 @@ def load_settings(settings_path):
       print(exc)
       sys.exit(1)
 
+def set_by_path(data, path, value):
+  """Set nested key via dotted path (numeric segments = list indexes)."""
+  parts = path.split('.')
+  cur = data
+  for i, part in enumerate(parts[:-1]):
+    key = int(part) if part.isdigit() else part
+    if isinstance(key, str) and (key not in cur or cur[key] is None):
+      if parts[i + 1].isdigit():
+        # Seed index 0 so a following .0 override can continue through the path.
+        # Invalid indexes on existing lists still raise IndexError below.
+        if int(parts[i + 1]) == 0:
+          if i + 2 < len(parts):
+            seed = [] if parts[i + 2].isdigit() else {}
+          else:
+            seed = None
+          cur[key] = [seed]
+        else:
+          cur[key] = []
+      else:
+        cur[key] = {}
+    cur = cur[key]
+  last = parts[-1]
+  cur[int(last) if last.isdigit() else last] = value
+
+def apply_overrides(settings, overrides):
+  for override in overrides:
+    if '=' not in override:
+      print("Error: override must be KEY=VALUE, got: %s" % override)
+      sys.exit(1)
+    key, raw = override.split('=', 1)
+    try:
+      value = yaml.safe_load(raw)
+    except yaml.YAMLError:
+      value = raw
+    try:
+      set_by_path(settings, key, value)
+    except (KeyError, IndexError, TypeError) as exc:
+      print("Error: cannot apply override '%s': %s" % (override, exc))
+      sys.exit(1)
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('-s', '--start', action='store_true', help="Start dci-rhel-agent")
@@ -49,6 +90,7 @@ def main():
     parser.add_argument('-v', '--verbosity', action='store', help="Verbosity level for Ansible log (0-4).  Default is 1", type=int, choices=range(5), default=1)
     parser.add_argument('--tests-only', action='store_true', help="Skip provisioning and only run enabled RH tests and user tests.")
     parser.add_argument('-e', '--environment', action='append', help="Set custom environment variables from the command line, usage: -e var_name=value", nargs='+')
+    parser.add_argument('-o', '--override', action='append', default=[], help="Override a settings.yml key (dotted path). Repeatable. Example: -o topics.0.topic=RHEL-9.4")
 
     args = parser.parse_args()
 
@@ -69,56 +111,76 @@ def main():
 
     if args.start:
         settings = load_settings(settings_path)
-        provisioner_dir = settings.get('lab', {}).get('provisioner_dir', None)
-        if provisioner_dir is not None:
-            logs_path = '{0}/logs'.format(provisioner_dir)
-        else:
-            logs_path = default_value['logs_path']
-        if 'local_repo' in settings.keys():
-            local_repo = settings['local_repo']
-        else:
-            print ("INFO: local_repo is NOT set in %s. Using default value." % default_value['local_repo'])
-            local_repo = default_value['local_repo']
+        temp_settings = None
+        try:
+            if args.override:
+                apply_overrides(settings, args.override)
+                tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.yml', prefix='dci-rhel-agent-settings-', delete=False)
+                # Record path immediately so cleanup runs even if dump fails.
+                temp_settings = tmp.name
+                try:
+                    # width=inf keeps power_* values on one line so the playbook's
+                    # line-based redaction before dci_file upload still matches.
+                    yaml.safe_dump(settings, tmp, default_flow_style=False, width=float('inf'))
+                finally:
+                    tmp.close()
+                settings_path = temp_settings
+            provisioner_dir = settings.get('lab', {}).get('provisioner_dir', None)
+            if provisioner_dir is not None:
+                logs_path = '{0}/logs'.format(provisioner_dir)
+            else:
+                logs_path = default_value['logs_path']
+            if 'local_repo' in settings.keys():
+                local_repo = settings['local_repo']
+            else:
+                print ("INFO: local_repo is NOT set in %s. Using default value." % default_value['local_repo'])
+                local_repo = default_value['local_repo']
 
-        # If agent is NOT in dev/debug mode, update DCI packages automatically.
-        if args.debug is False and args.local is False:
-          # Start dci package update
-          myCmd = 'yum upgrade -y \*dci\*'
-          proc = subprocess.Popen(myCmd, shell=True)
-          proc.wait()
-          myCmd = 'podman pull %s' % (dci_rhel_agent_url)
-          proc = subprocess.Popen(myCmd, shell=True)
-          proc.wait()
+            # If agent is NOT in dev/debug mode, update DCI packages automatically.
+            if args.debug is False and args.local is False:
+              # Start dci package update
+              myCmd = 'yum upgrade -y \*dci\*'
+              proc = subprocess.Popen(myCmd, shell=True)
+              proc.wait()
+              myCmd = 'podman pull %s' % (dci_rhel_agent_url)
+              proc = subprocess.Popen(myCmd, shell=True)
+              proc.wait()
 
-        # Start dci-rhel-agent
-        volumes = {
-                hooks_path:'/etc/dci-rhel-agent/hooks:z',
-                '/etc/dci-rhel-agent/secrets':'/etc/dci-rhel-agent/secrets:z',
-                '/etc/dci-rhel-agent/inventory':'/etc/dci-rhel-agent/inventory:z',
-                settings_path:'/etc/dci-rhel-agent/settings.yml:z',
-                logs_path:'/logs:z',
-                local_repo:'/data:z',
-        }
-        # if "-l" is used, we want to override container code with local code (dev mode)
-        if args.local:
-          local_source_path = os.environ.get('LOCAL_SOURCE_PATH', './dci-rhel-agent')
-          volumes[local_source_path] = '/usr/share/dci-rhel-agent:z'
+            # Start dci-rhel-agent
+            volumes = {
+                    hooks_path:'/etc/dci-rhel-agent/hooks:z',
+                    '/etc/dci-rhel-agent/secrets':'/etc/dci-rhel-agent/secrets:z',
+                    '/etc/dci-rhel-agent/inventory':'/etc/dci-rhel-agent/inventory:z',
+                    settings_path:'/etc/dci-rhel-agent/settings.yml:z',
+                    logs_path:'/logs:z',
+                    local_repo:'/data:z',
+            }
+            # if "-l" is used, we want to override container code with local code (dev mode)
+            if args.local:
+              local_source_path = os.environ.get('LOCAL_SOURCE_PATH', './dci-rhel-agent')
+              volumes[local_source_path] = '/usr/share/dci-rhel-agent:z'
 
-        myCmd = 'source /etc/dci-rhel-agent/dcirc.sh && '
-        myCmd = myCmd + 'podman run --rm -ti --network host -e DCI_CLIENT_ID -e DCI_API_SECRET -e DCI_CS_URL -e SKIP_DOWNLOAD=%s -e VERBOSITY=%s -e TESTS_ONLY=%s' % (args.skip_download, args.verbosity, args.tests_only)
+            myCmd = 'source /etc/dci-rhel-agent/dcirc.sh && '
+            myCmd = myCmd + 'podman run --rm -ti --network host -e DCI_CLIENT_ID -e DCI_API_SECRET -e DCI_CS_URL -e SKIP_DOWNLOAD=%s -e VERBOSITY=%s -e TESTS_ONLY=%s' % (args.skip_download, args.verbosity, args.tests_only)
 
-        if args.environment:
-          var_list = [item for sublist in args.environment for item in sublist]
-          for var in var_list:
-            myCmd = myCmd + ' -e ' + var
+            if args.environment:
+              var_list = [item for sublist in args.environment for item in sublist]
+              for var in var_list:
+                myCmd = myCmd + ' -e ' + var
 
-        for key, value in volumes.items():
-          myCmd = myCmd + ' -v ' + key + ':' + value
+            for key, value in volumes.items():
+              myCmd = myCmd + ' -v ' + key + ':' + value
 
-        myCmd = myCmd + ' %s %s' % (dci_rhel_agent_url, entrypoint)
-        proc = subprocess.Popen(myCmd, shell=True)
-        proc.wait()
-        sys.exit(proc.returncode)
+            myCmd = myCmd + ' %s %s' % (dci_rhel_agent_url, entrypoint)
+            proc = subprocess.Popen(myCmd, shell=True)
+            proc.wait()
+            sys.exit(proc.returncode)
+        finally:
+            if temp_settings:
+                try:
+                    os.unlink(temp_settings)
+                except OSError:
+                    pass
     else:
       parser.print_help(sys.stderr)
 
