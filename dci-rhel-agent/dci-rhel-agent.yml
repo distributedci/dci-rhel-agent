@@ -78,7 +78,11 @@
              | unique(case_sensitive=true) | list }}
       vars:
         _settings: "{{ lookup('file', '/etc/dci-rhel-agent/settings.yml') }}"
-        _sol_commands: "{{ _settings | regex_findall('(?m)^[ \t]*sol_command[ \t]*:[ \t]*(.*)$') }}"
+        # Decode the YAML instead of matching "sol_command: ..." lines so
+        # folded (">") and literal ("|") sol_command values are picked up
+        # too, not just ones written inline on the key's own line.
+        _settings_parsed: "{{ _settings | from_yaml }}"
+        _sol_commands: "{{ _settings_parsed | community.general.json_query('topics[].systems[].sol_command') | default([]) }}"
         _sol_password_re: '(?:^|\s)(?:-P|--pass(?:word|wd))[ \t=]*("[^"]*"|\x27[^\x27]*\x27|\S+)'
         _sol_userpass_re: '(?:^|\s)(?:-u|--user[ =])[ \t]*[^\s:]*:("[^"]*"|\x27[^\x27]*\x27|\S+)'
         _power_key_re: '(?m)^[ \t]*power_(?:password|pass)[ \t]*:[ \t]*'
@@ -96,14 +100,31 @@
         upload_secrets_regexp: >-
           {{ upload_secrets | unique(case_sensitive=true)
              | sort(reverse=true, case_sensitive=true)
+             | map('regex_replace', '&', _amp_ph)
+             | map('regex_replace', '<', _lt_ph)
+             | map('regex_replace', '>', _gt_ph)
+             | map('regex_replace', '"', _quot_ph)
+             | map('regex_replace', "'", _apos_ph)
              | map('regex_escape')
-             | map('regex_replace', '[\\\\]?&', _amp)
-             | map('regex_replace', '[\\\\]?<', _lt)
-             | map('regex_replace', '[\\\\]?>', _gt)
-             | map('regex_replace', '[\\\\]?"', _quot)
-             | map('regex_replace', "[\\\\]?'", _apos)
+             | map('regex_replace', _amp_ph, _amp)
+             | map('regex_replace', _lt_ph, _lt)
+             | map('regex_replace', _gt_ph, _gt)
+             | map('regex_replace', _quot_ph, _quot)
+             | map('regex_replace', _apos_ph, _apos)
              | join('|') }}
       vars:
+        # Mark each XML-special character with a placeholder before
+        # escaping, then swap the placeholders for their entity-alternation
+        # patterns afterwards.  Matching "an optional backslash followed by
+        # the literal character" *after* regex_escape (as this used to do)
+        # can grab a backslash that regex_escape emitted to escape a
+        # different, preceding character, splitting that escape and
+        # corrupting (or invalidating) the resulting pattern.
+        _amp_ph: "\x01"
+        _lt_ph: "\x02"
+        _gt_ph: "\x03"
+        _quot_ph: "\x04"
+        _apos_ph: "\x05"
         _amp: '(?:&|&amp;|&#0*38;|&#[xX]0*26;)'
         _lt: '(?:<|&lt;|&#0*60;|&#[xX]0*3[cC];)'
         _gt: '(?:>|&gt;|&#0*62;|&#[xX]0*3[eE];)'

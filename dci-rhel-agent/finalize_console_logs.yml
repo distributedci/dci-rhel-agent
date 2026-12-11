@@ -12,7 +12,7 @@
 
     - name: 'Find the console logs for this job'
       find:
-        paths: /var/consoles
+        paths: "/var/consoles/{{ hostvars.localhost.job_id }}"
         file_type: file
       become: yes
       delegate_to: jumpbox

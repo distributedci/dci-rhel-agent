@@ -4,7 +4,7 @@
   block:
     - name: 'Find the console logs for {{ console_system }}'
       find:
-        paths: /var/consoles
+        paths: "/var/consoles/{{ hostvars.localhost.job_id }}"
         patterns:
           - "{{ console_system }}"
           - "{{ console_system }}-*"

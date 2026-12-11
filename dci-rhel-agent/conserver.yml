@@ -1,7 +1,10 @@
 ---
 #
 # Configure conserver on the jumpbox so that every system with a sol_command
-# gets its console captured to /var/consoles/<fqdn>.
+# gets its console captured to /var/consoles/<job_id>/<fqdn>.  The logs live
+# under the job's own directory, rather than directly under /var/consoles, so
+# a job can never pick up another job's (or a previous run's) console logs
+# just because setup for *this* job didn't get a chance to clear them out.
 - name: Setup conserver for console logging
   ignore_unreachable: true
   block:
@@ -34,17 +37,17 @@
         label: "{{ item.item }}"
       when: item.rc | default(0) != 0
 
-    - name: Clear console logs left over from a previous job
+    - name: Clear this job's console logs left over from a previous attempt
       file:
-        path: /var/consoles
+        path: "/var/consoles/{{ hostvars.localhost.job_id }}"
         state: absent
       become: yes
       delegate_to: jumpbox
       register: conserver_clear_result
 
-    - name: Create /var/consoles
+    - name: Create this job's console log directory
       file:
-        path: /var/consoles
+        path: "/var/consoles/{{ hostvars.localhost.job_id }}"
         state: directory
         mode: '0700'
         owner: root

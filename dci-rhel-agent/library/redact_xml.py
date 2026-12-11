@@ -53,17 +53,52 @@ def redact(value, compiled):
     return redacted, redacted != value
 
 
+# A reasonable, ASCII-centric approximation of the XML Name production.
+# Element and attribute names are written out raw (no entity escaping), so a
+# redacted name has to stay inside this syntax or the file can't be
+# serialized as valid XML.
+XML_NAME_RE = re.compile(r'^[A-Za-z_:][-.\w:]*$')
+
+
+def is_valid_name(name):
+    return bool(name) and XML_NAME_RE.match(name) is not None
+
+
 def redact_tree(tree, compiled):
     changed = False
+    unsafe = False
     for element in tree.iter():
+        # Comments and processing instructions (parse_with_comments keeps
+        # them in the tree) use ET.Comment/ET.ProcessingInstruction as their
+        # "tag", not a real name, so only redact actual element tags.
+        if isinstance(element.tag, str):
+            new_tag, hit = redact(element.tag, compiled)
+            if hit:
+                changed = True
+                if is_valid_name(new_tag):
+                    element.tag = new_tag
+                else:
+                    unsafe = True
+
         element.text, hit = redact(element.text, compiled)
         changed = changed or hit
         element.tail, hit = redact(element.tail, compiled)
         changed = changed or hit
-        for name, value in list(element.attrib.items()):
-            element.attrib[name], hit = redact(value, compiled)
-            changed = changed or hit
-    return changed
+
+        renamed_attrib = {}
+        for name, value in element.attrib.items():
+            new_name, name_hit = redact(name, compiled)
+            new_value, value_hit = redact(value, compiled)
+            if name_hit:
+                changed = True
+                if not is_valid_name(new_name) or new_name in renamed_attrib:
+                    unsafe = True
+                    new_name = name
+            changed = changed or value_hit
+            renamed_attrib[new_name] = new_value
+        element.attrib.clear()
+        element.attrib.update(renamed_attrib)
+    return changed, unsafe
 
 
 def parse_with_comments(path):
@@ -87,15 +122,26 @@ def markers_of(compiled):
 
 
 def still_matches(text, compiled, markers):
+    # Blank out marker occurrences with a newline rather than deleting them
+    # outright.  Deleting a marker can splice the real text on either side
+    # of it back together and manufacture a match that was never actually
+    # there (e.g. an unquoted-value fallback like "\S+" reading through to
+    # unrelated text past where the marker used to be).  A newline can't be
+    # bridged that way: it isn't part of any "[ \t=]" prefix class and isn't
+    # matched by "\S", so it still blocks that kind of fallback from
+    # latching onto the marker's own text, without opening this new gap.
     probe = text
     for marker in markers:
-        probe = probe.replace(marker, '')
+        probe = probe.replace(marker, '\n')
     return any(regexp.search(probe) for regexp, _ in compiled)
 
 
 def values_match(tree, compiled, markers):
     for element in tree.iter():
         values = [element.text, element.tail] + list(element.attrib.values())
+        if isinstance(element.tag, str):
+            values.append(element.tag)
+        values.extend(element.attrib.keys())
         for value in values:
             if value and still_matches(value, compiled, markers):
                 return True
@@ -144,11 +190,22 @@ def read_text(path):
     return raw.decode('utf-8', 'surrogateescape'), 'utf-8'
 
 
+TAG_RE = re.compile(r'(<[^>]*>)')
+
+
 def redact_as_text(module, path, compiled):
     original, encoding = read_text(path)
-    redacted = original
-    for regexp, replacement in compiled:
-        redacted = regexp.sub(replacement, redacted)
+    # Redact only the text between tags, so a greedy fallback pattern (e.g.
+    # the "\S+" unquoted-value branch of credential_arg_regexp) cannot eat
+    # into real markup, such as a following closing tag.
+    segments = TAG_RE.split(original)
+    for index, segment in enumerate(segments):
+        if TAG_RE.fullmatch(segment):
+            continue
+        for regexp, replacement in compiled:
+            segment = regexp.sub(replacement, segment)
+        segments[index] = segment
+    redacted = ''.join(segments)
     if redacted == original or module.check_mode:
         return redacted != original
     handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
@@ -178,9 +235,17 @@ def main():
                          msg="%s is not well formed XML (%s), redacted as plain text" % (path, err))
     except (IOError, OSError) as err:
         module.fail_json(msg="could not read %s: %s" % (path, err))
-    changed = redact_tree(tree, compiled)
+    changed, unsafe = redact_tree(tree, compiled)
     if not changed and still_matches(original, compiled, markers):
         changed = True
+    if unsafe:
+        # A credential was found inside an element or attribute name.  Those
+        # are written out raw, with no entity escaping, so the marker can't
+        # be substituted in place without producing invalid XML, and the
+        # plain-text fallback below deliberately leaves markup alone.  There
+        # is no safe way to redact this in place, so refuse to upload it.
+        module.fail_json(msg="%s has a credential embedded in an XML element "
+                              "or attribute name and cannot be redacted safely" % path)
     if changed and not module.check_mode:
         if values_match(tree, compiled, markers):
             # Nothing should reach this, but an upload must never carry a
