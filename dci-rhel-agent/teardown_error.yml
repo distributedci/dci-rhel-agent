@@ -13,7 +13,7 @@
     - name: 'Create temp dir for error logs if necessary'
       include_tasks: create_temp_dir.yml
       when:
-        - hostvars.localhost.job_logs is not defined
+        - hostvars.localhost.job_logs is not defined or hostvars.localhost.job_artifacts is not defined
         - not hostvars.localhost.logs_collected | default(false) | bool
 
     - name: 'Upload error logs to DCI Control Server'

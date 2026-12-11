@@ -159,6 +159,29 @@ def write_tree(module, tree, path):
     module.atomic_move(temp_path, path)
 
 
+def detect_wide_encoding(raw):
+    # Per XML spec Appendix F: a UTF-16/UTF-32 document with no BOM still
+    # gives itself away, because every well-formed XML document starts with
+    # '<' (U+003C), and how NUL bytes interleave around that first
+    # character pins down the width and byte order.  Without this check,
+    # such a file falls through to the UTF-8 fallback below, which decodes
+    # "successfully" (surrogateescape never raises) but turns every real
+    # character into itself-plus-stray-NULs - so a credential in it would
+    # never match any redaction pattern and would be uploaded as-is.
+    head = raw[:4]
+    if len(head) < 4:
+        return None
+    if head[0:3] == b'\x00\x00\x00' and head[3] != 0:
+        return 'utf-32-be'
+    if head[1:4] == b'\x00\x00\x00' and head[0] != 0:
+        return 'utf-32-le'
+    if head[0] == 0 and head[2] == 0 and head[1] != 0 and head[3] != 0:
+        return 'utf-16-be'
+    if head[1] == 0 and head[3] == 0 and head[0] != 0 and head[2] != 0:
+        return 'utf-16-le'
+    return None
+
+
 def read_text(path):
     with open(path, 'rb') as handle:
         raw = handle.read()
@@ -170,7 +193,11 @@ def read_text(path):
             break
 
     if encoding is None:
-        # No mark, so the declaration is in an ASCII compatible encoding.
+        encoding = detect_wide_encoding(raw)
+
+    if encoding is None:
+        # No mark and not a wide encoding, so the declaration (if any) is in
+        # an ASCII compatible encoding.
         declared = DECLARED_ENCODING.match(raw[:256])
         if declared:
             try:
@@ -184,23 +211,89 @@ def read_text(path):
         if candidate is None:
             continue
         try:
-            return raw.decode(candidate, 'surrogateescape'), candidate
+            text = raw.decode(candidate, 'surrogateescape')
         except (LookupError, UnicodeDecodeError, UnicodeError):
             continue
-    return raw.decode('utf-8', 'surrogateescape'), 'utf-8'
+        if '\x00' in text:
+            # A real XML document can never contain a NUL character, so one
+            # showing up here means this guess is wrong - most likely a wide
+            # encoding this function doesn't recognize.  Decoding as UTF-8
+            # "succeeds" regardless of the real encoding (surrogateescape
+            # never raises), so this is the only signal available; silently
+            # keeping a wrong guess is what lets a credential slip through
+            # redaction unmatched; use the file instead.
+            continue
+        return text, candidate
+    raise ValueError("could not determine a usable text encoding for %s" % path)
 
 
-TAG_RE = re.compile(r'(<[^>]*>)')
+def split_tags(text):
+    """Split text into alternating non-tag/tag segments: text, tag, text,
+    tag, ..., text - the same shape re.split(r'(<[^>]*>)', text) produces.
+
+    A regex match attempt that reads to the next '>' (or to the end of the
+    string, on failure) restarts at every '<' it couldn't close, so a run of
+    unmatched '<' characters makes re.split's repeated suffix scans
+    quadratic in the length of that run.  This does the same single-pass,
+    leftmost '<' to following '>' scan re.split relies on, but without ever
+    re-scanning a suffix it has already looked at, so it stays linear.
+    """
+    segments = []
+    pos = 0
+    while True:
+        start = text.find('<', pos)
+        if start == -1:
+            segments.append(text[pos:])
+            return segments
+        end = text.find('>', start + 1)
+        if end == -1:
+            segments.append(text[pos:])
+            return segments
+        segments.append(text[pos:start])
+        segments.append(text[start:end + 1])
+        pos = end + 1
+
+
+ATTR_VALUE_RE = re.compile(r'''=(\s*)("[^"]*"|'[^']*')''')
+
+
+def redact_tag(tag, compiled):
+    """Redact credentials from a '<...>' tag's attribute values only.
+
+    The tag name, attribute names, and surrounding syntax ('<', '>', '=',
+    whitespace) are left untouched, so a credential sitting in an opening
+    tag's attribute (e.g. <item password="secret">) still gets redacted
+    without risking the tag's own structure.
+    """
+    def repl(match):
+        space, quoted = match.groups()
+        quote = quoted[0]
+        inner = quoted[1:-1]
+        for regexp, replacement in compiled:
+            inner = regexp.sub(replacement, inner)
+        return '=' + space + quote + inner + quote
+    return ATTR_VALUE_RE.sub(repl, tag)
 
 
 def redact_as_text(module, path, compiled):
-    original, encoding = read_text(path)
-    # Redact only the text between tags, so a greedy fallback pattern (e.g.
-    # the "\S+" unquoted-value branch of credential_arg_regexp) cannot eat
-    # into real markup, such as a following closing tag.
-    segments = TAG_RE.split(original)
+    try:
+        original, encoding = read_text(path)
+    except ValueError as err:
+        # This is the last line of defense before a file is either left
+        # alone or uploaded, so an unreadable encoding has to stop the task
+        # rather than silently redact (and therefore upload) raw bytes that
+        # were never decoded, and so never matched, in the first place.
+        module.fail_json(msg="%s: %s" % (path, err))
+    # Redact the text between tags normally, so a greedy fallback pattern
+    # (e.g. the "\S+" unquoted-value branch of credential_arg_regexp) cannot
+    # eat into real markup, such as a following closing tag.  Tag segments
+    # themselves still get their attribute values redacted (see
+    # redact_tag()) - skipping them entirely would let a credential sitting
+    # in an opening tag's attribute reach the upload unredacted.
+    segments = split_tags(original)
     for index, segment in enumerate(segments):
-        if TAG_RE.fullmatch(segment):
+        if index % 2 == 1:
+            segments[index] = redact_tag(segment, compiled)
             continue
         for regexp, replacement in compiled:
             segment = regexp.sub(replacement, segment)

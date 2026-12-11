@@ -63,6 +63,12 @@
           - '*.xml'
         file_type: file
       register: staged_artifacts
+      # job_artifacts.path may not exist (e.g. create_temp_dir.yml only got
+      # partway through before an error/failure triggered this collection),
+      # in which case there is nothing to find here, but the logs under
+      # job_logs.path - including ansible.log - should still be collected
+      # and uploaded below.
+      when: hostvars.localhost.job_artifacts is defined
 
     - name: Sort the staged files by how they have to be redacted
       set_fact:
@@ -143,6 +149,8 @@
       file:
         state: absent
         path: "{{ item }}"
-      with_items:
-        - "{{ hostvars.localhost.job_logs.path }}"
-        - "{{ hostvars.localhost.job_artifacts.path }}"
+      # job_artifacts may not have been created (see the find task above),
+      # so only include its path here if it actually exists.
+      with_items: >-
+        {{ [hostvars.localhost.job_logs.path]
+           + ([hostvars.localhost.job_artifacts.path] if hostvars.localhost.job_artifacts is defined else []) }}

@@ -29,6 +29,17 @@
       loop_control:
         label: "{{ item.path }}"
 
+    # Only reached if every fetch above succeeded: a failed fetch fails this
+    # task, which skips straight to the rescue block below instead of
+    # reaching this cleanup, so the job's console logs are retained on the
+    # jumpbox whenever a fetch didn't actually complete.
+    - name: "Remove this job's console logs from the jumpbox now that they're fetched"
+      file:
+        path: "/var/consoles/{{ hostvars.localhost.job_id }}"
+        state: absent
+      become: yes
+      delegate_to: jumpbox
+
   rescue:
     - name: 'Console log finalization failed'
       debug:

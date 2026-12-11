@@ -289,7 +289,7 @@ systems:
 If you use the default settings and allow dci-rhel-agent-setup to configure the test network then all dns should work.
 If you setup your network yourself make sure all FQDN must resolve locally on the DCI jumpbox. If you don't have proper DNS records, please update `/etc/hosts` then reload `dnsmasq` service. Also, the supported architecture of the systems must be entered in settings in order for the agent to properly provision a system with the correct architecture.
 
-All provision jobs in the same topic will run concurrently, but each topic will run consecutively. Running two instances of the agent simultaneously with different settings files is possible.  If you do this a best practice is to separate the settings by topic.  ie: settings-rhel8.yml and settings-rhel9.yml and run them with --config settings-rhel8.yml for example.
+All provision jobs in the same topic will run concurrently, but each topic will run consecutively.
 
 #### How to add tags to a job ?
 
