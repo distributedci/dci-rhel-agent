@@ -172,7 +172,7 @@ def main():
     try:
         original, _ = read_text(path)
         tree = parse_with_comments(path)
-    except ET.ParseError as err:
+    except (ET.ParseError, ValueError, LookupError) as err:
         changed = redact_as_text(module, path, compiled)
         module.exit_json(changed=changed, path=path, well_formed=False,
                          msg="%s is not well formed XML (%s), redacted as plain text" % (path, err))

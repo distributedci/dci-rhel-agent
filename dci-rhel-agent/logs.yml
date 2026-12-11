@@ -78,6 +78,7 @@
         regexp: '{{ credential_arg_regexp }}'
         replace: '\g<1>{{ redacted_placeholder }}'
       loop: '{{ staged_text_files }}'
+      no_log: true
 
     - name: Redact credentials from the files staged for upload
       delegate_to: localhost

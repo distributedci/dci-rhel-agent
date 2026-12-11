@@ -40,6 +40,7 @@
         state: absent
       become: yes
       delegate_to: jumpbox
+      register: conserver_clear_result
 
     - name: Create /var/consoles
       file:
@@ -50,6 +51,7 @@
         group: root
       become: yes
       delegate_to: jumpbox
+      register: conserver_dir_result
 
     - name: Create conserver.cf file
       template:
@@ -60,6 +62,7 @@
         mode: 0600
       become: yes
       delegate_to: jumpbox
+      register: conserver_cf_result
 
     # Not enabled at boot.  conserver only ever runs for the duration of a job,
     # and letting systemd restart it after a reboot would reattach the SOL
@@ -71,10 +74,25 @@
         enabled: no
       become: yes
       delegate_to: jumpbox
+      register: conserver_service_result
+
+    - name: Check whether the jumpbox was reachable for conserver setup
+      set_fact:
+        conserver_jumpbox_unreachable: >-
+          {{ [conserver_clear_result, conserver_dir_result, conserver_cf_result, conserver_service_result]
+             | selectattr('unreachable', 'defined')
+             | selectattr('unreachable')
+             | list | length > 0 }}
 
     - name: Conserver setup completed successfully
       debug:
         msg: "Conserver setup completed - console logging is now active with fresh log files"
+      when: not conserver_jumpbox_unreachable
+
+    - name: Conserver setup unavailable - jumpbox unreachable
+      debug:
+        msg: "Warning: jumpbox was unreachable during conserver setup, console logging will not be available but job will continue"
+      when: conserver_jumpbox_unreachable
 
   rescue:
     - name: Conserver setup failed
