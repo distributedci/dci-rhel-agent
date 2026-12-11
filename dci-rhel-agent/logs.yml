@@ -14,9 +14,99 @@
     #When Ansible verbosity is at levels 3 or 4, ansible copy module has checksum error due
     #to file changing between generation of initial checksum and final checksum after copy
     - name: Copy ansible.log file to logs directory
-      shell: 'cp /var/log/ansible.log {{ job_logs.path }}'
+      shell: 'cp /var/log/ansible.log {{ hostvars.localhost.job_logs.path }}'
       delegate_to: localhost
       when: ansible_log_check.stat.exists
+
+    - name: Collect console logs
+      include_tasks:
+        file: finalize_console_logs.yml
+        apply:
+          tags: conserver
+      when: systems | default({}) | dict2items | selectattr('value.sol_command', 'defined') | list | length > 0
+      tags: conserver
+
+    - name: Create the staging directories for the provisioner and lab logs
+      delegate_to: localhost
+      file:
+        path: '{{ hostvars.localhost.job_logs.path }}/{{ item }}'
+        state: directory
+        mode: '0700'
+      loop:
+        - provisioner
+        - lab
+
+    - name: Stage the provisioner and lab logs for redaction
+      delegate_to: localhost
+      copy:
+        src: '{{ item }}'
+        dest: '{{ hostvars.localhost.job_logs.path }}/{{ item | dirname | basename }}/{{ item | basename }}'
+        remote_src: yes
+      with_fileglob:
+        - '/logs/provisioner/*'
+        - '/logs/lab/*'
+
+    - name: Find the log files staged for upload
+      delegate_to: localhost
+      find:
+        paths: '{{ hostvars.localhost.job_logs.path }}'
+        recurse: yes
+        file_type: file
+      register: staged_logs
+
+    - name: Find the artifact files staged for upload
+      delegate_to: localhost
+      find:
+        paths: '{{ hostvars.localhost.job_artifacts.path }}'
+        patterns:
+          - '*.log'
+          - '*.xml'
+        file_type: file
+      register: staged_artifacts
+      # job_artifacts.path may not exist (e.g. create_temp_dir.yml only got
+      # partway through before an error/failure triggered this collection),
+      # in which case there is nothing to find here, but the logs under
+      # job_logs.path - including ansible.log - should still be collected
+      # and uploaded below.
+      when: hostvars.localhost.job_artifacts is defined
+
+    - name: Sort the staged files by how they have to be redacted
+      set_fact:
+        staged_text_files: "{{ _staged | rejectattr('path', 'search', '\\.xml$') | map(attribute='path') | list }}"
+        staged_xml_files: "{{ _staged | selectattr('path', 'search', '\\.xml$') | map(attribute='path') | list }}"
+      vars:
+        _staged: "{{ (staged_logs.files | default([])) + (staged_artifacts.files | default([])) }}"
+
+    - name: Redact credential arguments from the files staged for upload
+      delegate_to: localhost
+      replace:
+        path: '{{ item }}'
+        regexp: '{{ credential_arg_regexp }}'
+        replace: '\g<1>{{ redacted_placeholder }}'
+      loop: '{{ staged_text_files }}'
+      no_log: true
+
+    - name: Redact credentials from the files staged for upload
+      delegate_to: localhost
+      replace:
+        path: '{{ item }}'
+        regexp: '{{ hostvars.localhost.upload_secrets_regexp }}'
+        replace: '{{ redacted_placeholder }}'
+      loop: '{{ staged_text_files }}'
+      when: hostvars.localhost.upload_secrets_regexp | default('') | length > 0
+      no_log: true
+
+    - name: Redact the credentials from the XML artifacts staged for upload
+      delegate_to: localhost
+      redact_xml:
+        path: '{{ item }}'
+        patterns:
+          - regexp: '{{ credential_arg_regexp }}'
+            replace: '\g<1>{{ redacted_placeholder }}'
+          - regexp: '{{ hostvars.localhost.upload_secrets_regexp | default("") }}'
+            replace: '{{ redacted_placeholder }}'
+      loop: '{{ staged_xml_files }}'
+      no_log: true
 
     - name: Upload logs directory to DCI Control Server
       delegate_to: localhost
@@ -28,11 +118,12 @@
         path: '{{ item }}'
         name: '{{ item | basename }}'
         job_id: '{{ hostvars.localhost.job_id }}'
-      with_fileglob:
-        - '{{ hostvars.localhost.job_logs.path }}/*'
-        - '{{ hostvars.localhost.job_artifacts.path }}/*.log'
-        - '/logs/provisioner/*'
-        - '/logs/lab/*'
+      # Upload exactly what was redacted above.  staged_text_files comes
+      # from the same file_type: file find() results used for redaction, so
+      # a symlinked log/artifact that was skipped there is skipped here too,
+      # rather than being pulled back in - unredacted - by a fileglob (which,
+      # unlike find(file_type: file), does include symlinks).
+      loop: '{{ staged_text_files }}'
 
     - name: Upload artifacts directory to DCI Control Server
       delegate_to: localhost
@@ -45,12 +136,21 @@
         name: "{{ item | basename | regex_replace('^(.*\\.cli\\.)?(.*).xml$','\\2') }}"
         job_id: '{{ hostvars.localhost.job_id }}'
         mime: 'application/junit'
-      with_fileglob: '{{ hostvars.localhost.job_artifacts.path }}/*.xml'
+      loop: '{{ staged_xml_files }}'
+
+    - name: Mark the job logs as collected
+      set_fact:
+        logs_collected: true
+      delegate_to: localhost
+      delegate_facts: true
 
     - name: Delete tmp logs directories
+      delegate_to: localhost
       file:
         state: absent
         path: "{{ item }}"
-      with_items:
-        - "{{ job_logs.path }}"
-        - "{{ job_artifacts.path }}"
+      # job_artifacts may not have been created (see the find task above),
+      # so only include its path here if it actually exists.
+      with_items: >-
+        {{ [hostvars.localhost.job_logs.path]
+           + ([hostvars.localhost.job_artifacts.path] if hostvars.localhost.job_artifacts is defined else []) }}

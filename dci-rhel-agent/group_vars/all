@@ -8,3 +8,11 @@ lab_port: 8008
 bridge_name: "br-dci"
 bridge_zone: libvirt
 libvirt_images_dir: /var/lib/libvirt/images
+# The negative lookahead keeps this idempotent across repeated runs (e.g. a
+# retried teardown re-running logs.yml on already-staged files): without it,
+# the "\S+" fallback only matches the first word of the (multi-word)
+# redacted_placeholder, and substituting the full marker back in for just
+# that word appends another copy of the rest of the marker on every pass.
+credential_arg_regexp: '((?:^|[ \t])(?:-P|--pass(?:word|wd))[ \t=]*)((?!{{ redacted_placeholder | regex_escape }})(?:"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|\S+))'
+redacted_placeholder: '<redacted for security>'
+redacted_xml_placeholder: '[redacted for security]'
